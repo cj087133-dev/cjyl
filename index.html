@@ -60,7 +60,7 @@
   .wl-chg.up{background:var(--up-bg)} .wl-chg.dn{background:var(--dn-bg)}
   @keyframes flashUp{0%{color:var(--up)}100%{color:var(--tx)}}
   @keyframes flashDn{0%{color:var(--dn)}100%{color:var(--tx)}}
-  .flash-up{animation:flashUp .7s ease-out} .flash-dn{animation:flashDn .7s ease-out}
+  .flash-up{animation:flashUp .45s ease-out} .flash-dn{animation:flashDn .45s ease-out}
 
   /* price head */
   .phead{display:flex;align-items:flex-end;gap:18px;padding:13px 16px 10px;flex-wrap:wrap}
@@ -189,7 +189,7 @@
   <div class="src">
     <span class="badge"><span class="dot" id="srcDot"></span>&nbsp;<span id="srcName">连接中…</span></span>
     <span>数据时间 <span class="num" id="clock">--:--:--</span></span>
-    <span class="dim3" id="refreshNote">行情每2.5秒刷新</span>
+    <span class="dim3" id="refreshNote">实时推送连接中…</span>
   </div>
 </header>
 <div class="errbar" id="errbar"></div>
@@ -306,7 +306,7 @@
 </div>
 
 <footer>
-  <b>免责声明：</b>本页行情来自公开交易所接口（OKX / Kraken / Coinbase，页面顶部标注当前来源），AI 分析由页面内的指标模型根据实时行情、K线与盘口当场计算生成。概率为模型估算，不代表真实发生率。全部内容只作行情分析参考，<b>不构成投资建议，不提供下单服务</b>。加密资产波动极大，杠杆交易可能亏光本金，请独立判断、自担风险。
+  <b>免责声明：</b>本页行情来自公开交易所接口（OKX / Kraken / Coinbase，页面顶部标注当前来源与刷新方式：优先 WebSocket 实时推送，断线自动切轮询，被限流自动降速），AI 分析由页面内的指标模型根据实时行情、K线与盘口当场计算生成。概率为模型估算，不代表真实发生率。全部内容只作行情分析参考，<b>不构成投资建议，不提供下单服务</b>。加密资产波动极大，杠杆交易可能亏光本金，请独立判断、自担风险。
 </footer>
 
 <nav class="bottomnav" id="bottomnav">
@@ -335,7 +335,8 @@ var S = {
   tickers: {},            // sym -> {last,open24,high24,low24,volUsd,ts}
   candles: {},            // tf -> [{t,o,h,l,c,v}] 当前币
   book: null,             // {asks:[[p,q]],bids:[[p,q]],ts}
-  analysis: null, lastOk: 0, failStreak: 0, hover: null
+  analysis: null, lastOk: 0, failStreak: 0, hover: null,
+  pollMs: 800, rlUntil: 0, everOk: false, srcDown: false, _rendered: {}, _renderedBig: null, _pollFlip: 0
 };
 var $ = function(id){ return document.getElementById(id); };
 function coinBySym(s){ for (var i=0;i<COINS.length;i++) if (COINS[i].sym===s) return COINS[i]; return null; }
@@ -371,16 +372,22 @@ function fetchJson(url, ms){
     var timer = setTimeout(function(){ if (ctrl) ctrl.abort(); reject(new Error("timeout")); }, ms||7000);
     fetch(url, ctrl ? {signal:ctrl.signal} : {}).then(function(r){
       clearTimeout(timer);
+      if (r.status === 429){ var e1 = new Error("rate limited"); e1.rateLimited = true; throw e1; }
       if (!r.ok) throw new Error("http "+r.status);
       return r.json();
-    }).then(resolve, function(e){ clearTimeout(timer); reject(e); });
+    }).then(function(j){
+      if (j && (j.code === "50011" || j.code === 50011)){
+        var e2 = new Error("rate limited"); e2.rateLimited = true; throw e2;
+      }
+      resolve(j);
+    }, function(e){ clearTimeout(timer); reject(e); });
   });
 }
 var SRC = {
   okx: {
     name:"OKX",
     ticker:function(c){
-      return fetchJson("https://www.okx.com/api/v5/market/ticker?instId="+c.okx).then(function(j){
+      return fetchJson("https://www.okx.com/api/v5/market/ticker?instId="+c.okx, 4500).then(function(j){
         var d = j.data && j.data[0]; if (!d) throw new Error("empty");
         return {last:+d.last, open24:+d.open24h, high24:+d.high24h, low24:+d.low24h,
                 volUsd:+d.volCcy24h, ts:+d.ts};
@@ -395,7 +402,7 @@ var SRC = {
       });
     },
     book:function(c){
-      return fetchJson("https://www.okx.com/api/v5/market/books?instId="+c.okx+"&sz=400").then(function(j){
+      return fetchJson("https://www.okx.com/api/v5/market/books?instId="+c.okx+"&sz=400", 4500).then(function(j){
         var d = j.data && j.data[0]; if (!d) throw new Error("empty");
         var m = function(a){ return a.map(function(r){ return [+r[0], +r[1]]; }); };
         return {asks:m(d.asks), bids:m(d.bids), ts:+d.ts};
@@ -405,7 +412,7 @@ var SRC = {
   kraken: {
     name:"Kraken",
     ticker:function(c){
-      return fetchJson("https://api.kraken.com/0/public/Ticker?pair="+c.kraken).then(function(j){
+      return fetchJson("https://api.kraken.com/0/public/Ticker?pair="+c.kraken, 4500).then(function(j){
         var k = Object.keys(j.result||{})[0]; if (!k) throw new Error("empty");
         var d = j.result[k];
         return {last:+d.c[0], open24:+d.o, high24:+d.h[1], low24:+d.l[1],
@@ -423,7 +430,7 @@ var SRC = {
       });
     },
     book:function(c){
-      return fetchJson("https://api.kraken.com/0/public/Depth?pair="+c.kraken+"&count=400").then(function(j){
+      return fetchJson("https://api.kraken.com/0/public/Depth?pair="+c.kraken+"&count=400", 4500).then(function(j){
         var k = Object.keys(j.result||{})[0]; if (!k) throw new Error("empty");
         var d = j.result[k];
         var m = function(a){ return a.map(function(r){ return [+r[0], +r[1]]; }); };
@@ -434,12 +441,9 @@ var SRC = {
   coinbase: {
     name:"Coinbase",
     ticker:function(c){
-      return Promise.all([
-        fetchJson("https://api.exchange.coinbase.com/products/"+c.cb+"/ticker"),
-        fetchJson("https://api.exchange.coinbase.com/products/"+c.cb+"/stats")
-      ]).then(function(r){
-        return {last:+r[0].price, open24:+r[1].open, high24:+r[1].high, low24:+r[1].low,
-                volUsd:+r[1].volume * +r[0].price, ts:Date.parse(r[0].time)||Date.now()};
+      return fetchJson("https://api.exchange.coinbase.com/products/"+c.cb+"/stats", 4500).then(function(d){
+        return {last:+d.last, open24:+d.open, high24:+d.high, low24:+d.low,
+                volUsd:+d.volume * +d.last, ts:Date.now()};
       });
     },
     candles:function(c, tf){
@@ -464,7 +468,7 @@ var SRC = {
       });
     },
     book:function(c){
-      return fetchJson("https://api.exchange.coinbase.com/products/"+c.cb+"/book?level=2").then(function(j){
+      return fetchJson("https://api.exchange.coinbase.com/products/"+c.cb+"/book?level=2", 4500).then(function(j){
         if (!j || !j.asks) throw new Error("empty");
         var m = function(a){ return a.slice(0,400).map(function(r){ return [+r[0], +r[1]]; }); };
         return {asks:m(j.asks), bids:m(j.bids), ts:Date.now()};
@@ -474,29 +478,71 @@ var SRC = {
 };
 var SRC_ORDER = ["okx","kraken","coinbase"];
 function src(){ return SRC[S.source]; }
+function basePollMs(){ return S.source==="okx" ? 800 : S.source==="kraken" ? 1500 : 2000; }
+function pollSec(){ return (S.pollMs/1000).toFixed(1).replace(/\.0$/,""); }
+function updateModeLabel(){
+  var dot = $("srcDot"), name = $("srcName"), note = $("refreshNote");
+  if (S.srcDown && !WS.connected){
+    note.textContent = "轮询每"+pollSec()+"秒重试 · 正在重连实时推送";
+    return;
+  }
+  if (WS.connected && WS.kind === "okx"){
+    dot.className = "dot"; name.textContent = "OKX 实时推送";
+    note.textContent = "WebSocket实时推送 · 价格变动即时刷新";
+  } else if (WS.connected && WS.kind === "coinbase"){
+    dot.className = "dot"; name.textContent = "Coinbase 实时推送";
+    note.textContent = "价格实时推送 · 买卖盘每"+pollSec()+"秒刷新";
+  } else if (Date.now() < S.rlUntil){
+    dot.className = "dot warn"; name.textContent = S.sourceName + " 轮询";
+    note.textContent = "接口限流，已自动降速至每"+pollSec()+"秒刷新";
+  } else if (S.everOk){
+    dot.className = "dot"; name.textContent = S.sourceName + " 轮询";
+    note.textContent = "轮询每"+pollSec()+"秒刷新 · 正在重连实时推送";
+  }
+}
 function noteOk(){
-  S.lastOk = Date.now(); S.failStreak = 0;
-  $("srcDot").className = "dot";
-  $("srcName").textContent = S.sourceName + " 实时";
+  S.lastOk = Date.now(); S.failStreak = 0; S.everOk = true; S.srcDown = false;
   $("errbar").className = "errbar";
+  // 限流冷却结束，轮询速度逐步恢复
+  if (Date.now() >= S.rlUntil && S.pollMs > basePollMs())
+    S.pollMs = Math.max(basePollMs(), Math.round(S.pollMs/2));
+  updateModeLabel();
+}
+function noteRateLimit(){
+  S.rlUntil = Date.now() + 15000;
+  S.pollMs = Math.min(6000, Math.max(S.pollMs*2, 2000));
+  updateModeLabel();
 }
 function noteFail(){
+  if (WS.connected) return; // 实时推送在工作，REST偶发失败不切源
   S.failStreak++;
   if (S.failStreak >= 3){
     var idx = SRC_ORDER.indexOf(S.source);
     if (idx < SRC_ORDER.length-1){
       S.source = SRC_ORDER[idx+1]; S.sourceName = SRC[S.source].name; S.failStreak = 0;
+      S.pollMs = basePollMs();
       $("srcDot").className = "dot warn";
       $("srcName").textContent = "已切换到 " + S.sourceName;
       refreshAll(true);
       return;
     }
+    S.srcDown = true;
     $("srcDot").className = "dot bad";
     $("srcName").textContent = "数据源连接失败";
     var bar = $("errbar");
     bar.textContent = "三个公开数据源（OKX / Kraken / Coinbase）暂时都拉不到。页面保留最后一次数据" +
       (S.lastOk ? "（"+timeStr(S.lastOk)+"）" : "") + "，请检查网络，恢复后会自动继续刷新。";
     bar.className = "errbar show";
+    updateModeLabel();
+    if (!S._srcResetTimer){
+      S._srcResetTimer = setTimeout(function(){
+        S._srcResetTimer = 0;
+        if (WS.connected) return;
+        S.source = "okx"; S.sourceName = "OKX"; S.failStreak = 0;
+        S.srcDown = false; S.pollMs = basePollMs();
+        refreshAll(true);
+      }, 30000);
+    }
   }
 }
 
@@ -651,13 +697,14 @@ function buildWatchlist(){
     el.addEventListener("click", function(){ switchCoin(el.getAttribute("data-sym"), true); });
   });
 }
-function renderWatchlist(prev){
+function renderWatchlist(){
   COINS.forEach(function(c){
     var tk = S.tickers[c.sym]; if (!tk) return;
     var pxEl = $("wlpx-"+c.sym), chEl = $("wlchg-"+c.sym);
     if (!pxEl) return;
-    var old = prev && prev[c.sym] ? prev[c.sym].last : null;
+    var old = S._rendered[c.sym];
     pxEl.textContent = fmt(tk.last, c.dec);
+    S._rendered[c.sym] = tk.last;
     if (old!=null && tk.last!==old){
       pxEl.classList.remove("flash-up","flash-dn"); void pxEl.offsetWidth;
       pxEl.classList.add(tk.last>old ? "flash-up" : "flash-dn");
@@ -667,7 +714,7 @@ function renderWatchlist(prev){
     chEl.className = "wl-chg num " + (chg>=0?"up":"dn");
   });
 }
-function renderHead(prevPx){
+function renderHead(){
   var tk = S.tickers[S.coin.sym]; if (!tk) return;
   $("curSym").textContent = S.coin.sym;
   $("curPair").textContent = S.coin.sym + " / USDT · " + S.coin.name;
@@ -675,10 +722,11 @@ function renderHead(prevPx){
   $("bookSym").textContent = S.coin.sym + "/USDT · 上下2%";
   var big = $("bigPx");
   big.textContent = fmtPx(tk.last);
-  if (prevPx!=null && tk.last!==prevPx){
+  if (S._renderedBig!=null && tk.last!==S._renderedBig){
     big.classList.remove("flash-up","flash-dn"); void big.offsetWidth;
-    big.classList.add(tk.last>prevPx ? "flash-up" : "flash-dn");
+    big.classList.add(tk.last>S._renderedBig ? "flash-up" : "flash-dn");
   }
+  S._renderedBig = tk.last;
   var chg = tk.open24 ? (tk.last-tk.open24)/tk.open24*100 : 0;
   var bc = $("bigChg");
   bc.textContent = (chg>=0?"▲ ":"▼ ") + pct(chg) + "  (24小时)";
@@ -1020,8 +1068,11 @@ function askAI(q){
   typing.className = "msg ai";
   typing.innerHTML = '<span class="typing"><i></i><i></i><i></i></span>';
   log.appendChild(typing); log.scrollTop = log.scrollHeight;
-  // 先刷新一轮最新数据再回答，保证用的是提问这一刻的行情
-  refreshTickers().then(function(){ return refreshBook(); }).catch(function(){}).then(function(){
+  // 实时推送在工作就直接用最新数据；否则先刷新一轮再回答
+  var fresh = WS.connected && Date.now() - WS.lastMsg < 3000;
+  var pre = fresh ? Promise.resolve()
+                  : refreshTickers(true).then(function(){ return refreshBook(); });
+  pre.catch(function(){}).then(function(){
     setTimeout(function(){
       typing.remove();
       S.analysis = analyze() || S.analysis;
@@ -1031,31 +1082,223 @@ function askAI(q){
   });
 }
 
-/* ================= 刷新循环 ================= */
-function refreshTickers(){
-  var prev = {};
-  COINS.forEach(function(c){ if (S.tickers[c.sym]) prev[c.sym] = S.tickers[c.sym]; });
-  var prevPx = S.tickers[S.coin.sym] ? S.tickers[S.coin.sym].last : null;
-  return Promise.all(COINS.map(function(c){
-    return src().ticker(c).then(function(tk){ S.tickers[c.sym] = tk; return true; },
-                                   function(){ return false; });
-  })).then(function(res){
-    if (res.some(Boolean)){ noteOk(); } else { noteFail(); }
+/* ================= 实时推送（WebSocket优先，轮询兜底） ================= */
+var WS = {sock:null, kind:null, connected:false, tickerOk:false, bookOk:false,
+          lastMsg:0, retries:0, pingTimer:0, reconnectTimer:0,
+          bookAsks:null, bookBids:null, bookSeq:null, bookInst:null};
+function applyTicker(sym, tk){
+  S.tickers[sym] = tk;
+  if (sym === S.coin.sym){ // 用最新价修补各周期最后一根K线，图表跟价走
+    TFS.forEach(function(tf){
+      var cs = S.candles[tf];
+      if (cs && cs.length){
+        var last = cs[cs.length-1];
+        last.c = tk.last;
+        if (tk.last > last.h) last.h = tk.last;
+        if (tk.last < last.l) last.l = tk.last;
+      }
+    });
+  }
+}
+var _sched = {price:0, book:0}, _lastVerdict = 0;
+function schedulePrice(){
+  if (_sched.price) return;
+  _sched.price = setTimeout(function(){
+    _sched.price = 0;
     S.analysis = analyze() || S.analysis;
-    renderWatchlist(prev);
-    renderHead(prevPx);
-    $("clock").textContent = timeStr(Date.now());
+    renderWatchlist(); renderHead(); drawChart();
+    if (S.lastOk) $("clock").textContent = timeStr(S.lastOk);
+  }, 120);
+}
+function scheduleBook(){
+  if (_sched.book) return;
+  _sched.book = setTimeout(function(){
+    _sched.book = 0;
+    deriveWsBook();
+    S.analysis = analyze() || S.analysis;
+    renderBook();
+    if (Date.now() - _lastVerdict > 1000){
+      _lastVerdict = Date.now(); renderVerdict(); renderTfGrid();
+    }
+  }, 250);
+}
+function deriveWsBook(){
+  if (!WS.bookAsks || WS.bookInst !== S.coin.okx) return;
+  var asks = [], bids = [];
+  WS.bookAsks.forEach(function(q, px){ asks.push([px, q]); });
+  WS.bookBids.forEach(function(q, px){ bids.push([px, q]); });
+  asks.sort(function(a,b){ return a[0]-b[0]; });
+  bids.sort(function(a,b){ return b[0]-a[0]; });
+  S.book = {asks:asks.slice(0,400), bids:bids.slice(0,400), ts:WS.lastMsg || Date.now()};
+}
+function okxSubscribeArgs(coin){
+  var args = COINS.map(function(c){ return {channel:"tickers", instId:c.okx}; });
+  args.push({channel:"books", instId:coin.okx});
+  TFS.forEach(function(tf){ args.push({channel:"candle"+tf, instId:coin.okx}); });
+  return args;
+}
+function wsSend(obj){
+  if (WS.sock && WS.sock.readyState === 1) WS.sock.send(JSON.stringify(obj));
+}
+function wsResubscribeCoin(oldCoin, newCoin){
+  WS.bookAsks = null; WS.bookBids = null; WS.bookSeq = null; WS.bookInst = null;
+  if (!WS.connected || WS.kind !== "okx") return;
+  var un = [{channel:"books", instId:oldCoin.okx}];
+  TFS.forEach(function(tf){ un.push({channel:"candle"+tf, instId:oldCoin.okx}); });
+  wsSend({op:"unsubscribe", args:un});
+  var sub = [{channel:"books", instId:newCoin.okx}];
+  TFS.forEach(function(tf){ sub.push({channel:"candle"+tf, instId:newCoin.okx}); });
+  wsSend({op:"subscribe", args:sub});
+}
+function onOkxMsg(j){
+  if (!j.arg || !j.data || !j.data.length) return;
+  var ch = j.arg.channel, inst = j.arg.instId, d = j.data[0];
+  if (ch === "tickers"){
+    var c = null;
+    COINS.forEach(function(x){ if (x.okx === inst) c = x; });
+    if (!c) return;
+    applyTicker(c.sym, {last:+d.last, open24:+d.open24h, high24:+d.high24h,
+                        low24:+d.low24h, volUsd:+d.volCcy24h, ts:+d.ts});
+    schedulePrice();
+  } else if (ch === "books"){
+    if (inst !== S.coin.okx) return;
+    if (j.action === "snapshot" || !WS.bookAsks || WS.bookInst !== inst){
+      WS.bookAsks = new Map(); WS.bookBids = new Map(); WS.bookInst = inst;
+    } else if (d.prevSeqId != null && WS.bookSeq != null &&
+               +d.prevSeqId !== -1 && +d.prevSeqId !== WS.bookSeq){
+      // 序号断档，重新订阅拿快照
+      WS.bookAsks = null; WS.bookBids = null; WS.bookSeq = null; WS.bookInst = null;
+      wsSend({op:"unsubscribe", args:[{channel:"books", instId:inst}]});
+      wsSend({op:"subscribe", args:[{channel:"books", instId:inst}]});
+      return;
+    }
+    WS.bookSeq = +d.seqId;
+    (d.asks||[]).forEach(function(r){ var q=+r[1]; if (q===0) WS.bookAsks.delete(+r[0]); else WS.bookAsks.set(+r[0], q); });
+    (d.bids||[]).forEach(function(r){ var q=+r[1]; if (q===0) WS.bookBids.delete(+r[0]); else WS.bookBids.set(+r[0], q); });
+    scheduleBook();
+  } else if (ch.indexOf("candle") === 0){
+    if (inst !== S.coin.okx) return;
+    var tf = ch.slice(6), cs = S.candles[tf];
+    if (!cs || !cs.length) return;
+    var row = {t:+d[0], o:+d[1], h:+d[2], l:+d[3], c:+d[4], v:+d[5]};
+    var last = cs[cs.length-1];
+    if (row.t === last.t) cs[cs.length-1] = row;
+    else if (row.t > last.t){ cs.push(row); if (cs.length > 220) cs.shift(); }
+    schedulePrice();
+  }
+}
+function onCoinbaseMsg(j){
+  if (j.type !== "ticker" || !j.product_id) return;
+  var c = null;
+  COINS.forEach(function(x){ if (x.cb === j.product_id) c = x; });
+  if (!c) return;
+  applyTicker(c.sym, {last:+j.price, open24:+j.open_24h, high24:+j.high_24h,
+                      low24:+j.low_24h, volUsd:+j.volume_24h * +j.price,
+                      ts:Date.parse(j.time) || Date.now()});
+  schedulePrice();
+}
+function wsConnect(){
+  if (WS.sock && (WS.sock.readyState === 0 || WS.sock.readyState === 1)) return;
+  // OKX优先；连不上两次切Coinbase，再轮换重试
+  var kind = (WS.retries % 3 === 2) ? "coinbase" : "okx";
+  var url = kind === "okx" ? "wss://ws.okx.com:8443/ws/v5/public"
+                           : "wss://ws-feed.exchange.coinbase.com";
+  var sock;
+  try { sock = new WebSocket(url); } catch(e){ wsScheduleReconnect(); return; }
+  WS.sock = sock; WS.kind = kind;
+  var openTimer = setTimeout(function(){
+    if (sock.readyState !== 1){ try { sock.close(); } catch(e){} }
+  }, 5000);
+  sock.onopen = function(){
+    clearTimeout(openTimer);
+    WS.connected = true; WS.tickerOk = true;
+    WS.bookOk = (kind === "okx");
+    WS.lastMsg = Date.now(); WS.retries = 0;
+    S.everOk = true; S.srcDown = false; S.lastOk = Date.now();
+    if (kind === "okx"){
+      S.source = "okx"; S.sourceName = "OKX"; S.pollMs = basePollMs();
+      wsSend({op:"subscribe", args:okxSubscribeArgs(S.coin)});
+      clearInterval(WS.pingTimer);
+      WS.pingTimer = setInterval(function(){
+        if (sock.readyState === 1) sock.send("ping");
+      }, 20000);
+    } else {
+      wsSend({type:"subscribe",
+              product_ids:COINS.map(function(c){ return c.cb; }),
+              channels:["ticker"]});
+    }
+    $("errbar").className = "errbar";
+    updateModeLabel();
+  };
+  sock.onmessage = function(ev){
+    if (ev.data === "pong") return;
+    WS.lastMsg = Date.now(); S.lastOk = Date.now();
+    var j;
+    try { j = JSON.parse(ev.data); } catch(e){ return; }
+    if (kind === "okx") onOkxMsg(j); else onCoinbaseMsg(j);
+  };
+  sock.onerror = function(){ try { sock.close(); } catch(e){} };
+  sock.onclose = function(){
+    clearTimeout(openTimer); clearInterval(WS.pingTimer);
+    if (WS.sock === sock){
+      WS.sock = null; WS.connected = false; WS.tickerOk = false; WS.bookOk = false;
+      WS.bookAsks = null; WS.bookBids = null; WS.bookSeq = null; WS.bookInst = null;
+      updateModeLabel();
+      wsScheduleReconnect();
+    }
+  };
+}
+function wsScheduleReconnect(){
+  WS.retries++;
+  clearTimeout(WS.reconnectTimer);
+  var wait = Math.min(15000, 1000 * Math.pow(2, Math.min(WS.retries, 4)));
+  WS.reconnectTimer = setTimeout(wsConnect, wait);
+}
+
+/* ================= 刷新循环 ================= */
+function refreshTickers(all){
+  if (S._tickBusy) return Promise.resolve();
+  S._tickBusy = true;
+  var list = COINS;
+  if (!all && S.source === "okx"){
+    // 轮询时当前币每轮刷、其余轮流刷一半，压在接口限流内又保持快
+    S._pollFlip = 1 - S._pollFlip;
+    list = COINS.filter(function(c, i){
+      return c === S.coin || i % 2 === S._pollFlip;
+    });
+  }
+  return Promise.all(list.map(function(c){
+    return src().ticker(c).then(function(tk){ applyTicker(c.sym, tk); return {ok:true}; },
+      function(e){ return {ok:false, rl:!!(e && e.rateLimited)}; });
+  })).then(function(res){
+    S._tickBusy = false;
+    if (res.some(function(r){ return r.rl; })) noteRateLimit();
+    if (res.some(function(r){ return r.ok; })) noteOk(); else noteFail();
+    S.analysis = analyze() || S.analysis;
+    renderWatchlist();
+    renderHead();
+    if (S.lastOk) $("clock").textContent = timeStr(S.lastOk);
     drawChart();
   });
 }
 function refreshBook(){
+  if (S._bookBusy) return Promise.resolve();
+  S._bookBusy = true;
   var coin = S.coin;
   return src().book(coin).then(function(b){
+    S._bookBusy = false;
     if (S.coin !== coin) return;
     S.book = b; noteOk();
     S.analysis = analyze() || S.analysis;
-    renderBook(); renderVerdict(); renderTfGrid(); drawChart();
-  }, function(){ noteFail(); });
+    renderBook();
+    if (Date.now() - _lastVerdict > 1000){
+      _lastVerdict = Date.now(); renderVerdict(); renderTfGrid();
+    }
+    drawChart();
+  }, function(e){
+    S._bookBusy = false;
+    if (e && e.rateLimited) noteRateLimit(); else noteFail();
+  });
 }
 function refreshCandles(onlyTf){
   var coin = S.coin;
@@ -1068,25 +1311,33 @@ function refreshCandles(onlyTf){
   })).then(function(res){
     if (res.some(Boolean)) noteOk(); else noteFail();
     S.analysis = analyze() || S.analysis;
+    _lastVerdict = Date.now();
     renderAll();
   });
 }
 function renderAll(){
-  renderHead(null); renderTfGrid(); renderVerdict(); renderBook(); drawChart();
+  renderHead(); renderTfGrid(); renderVerdict(); renderBook(); drawChart();
 }
 function refreshAll(hard){
   if (hard){ S.candles = {}; S.book = null; }
-  refreshTickers(); refreshBook(); refreshCandles();
+  refreshTickers(true); refreshBook(); refreshCandles();
 }
 function switchCoin(sym, scrollChart){
   var c = coinBySym(sym); if (!c || c === S.coin) {
     if (scrollChart) showView("chart");
     return;
   }
-  S.coin = c; S.candles = {}; S.book = null; S.hover = null;
+  var oldCoin = S.coin;
+  S.coin = c; S.candles = {}; S.book = null; S.hover = null; S._renderedBig = null;
+  wsResubscribeCoin(oldCoin, c);
   Array.prototype.forEach.call(document.querySelectorAll(".wl-row"), function(el){
     el.classList.toggle("on", el.getAttribute("data-sym")===sym);
   });
+  $("curSym").textContent = sym;
+  $("curPair").textContent = sym + " / USDT · " + c.name;
+  $("tfSym").textContent = sym;
+  $("bookSym").textContent = sym + "/USDT · 上下2%";
+  if (!S.tickers[sym]){ $("bigPx").textContent = "—"; $("bigChg").textContent = "—"; }
   $("verdictOne").textContent = "正在拉取 "+sym+" 实时行情…";
   refreshAll(false);
   if (scrollChart) showView("chart");
@@ -1134,13 +1385,31 @@ window.addEventListener("resize", function(){
 });
 addMsg("我是趋势看盘 AI。行情、K线、买卖盘都是实时的，你问我的时候，我用那一刻的数据当场算给你。\n试试问：现在怎么看？支撑阻力在哪？盘口谁强？", "ai");
 refreshAll(false);
-setInterval(refreshTickers, 2500);
-setInterval(refreshBook, 2000);
-setInterval(function(){ refreshCandles(S.tf); }, 15000);
+wsConnect();
+// 轮询兜底：实时推送断开时每0.8秒刷（限流自动降速）；推送正常时不发请求
+(function pollLoop(){
+  setTimeout(function(){
+    if (!document.hidden){
+      if (!WS.tickerOk) refreshTickers(false);
+      if (!WS.bookOk) refreshBook();
+    }
+    pollLoop();
+  }, S.pollMs);
+})();
+setInterval(function(){ if (!WS.bookOk) refreshCandles(S.tf); }, 15000);
 setInterval(function(){ refreshCandles(); }, 60000);
-setInterval(function(){ $("clock").textContent = timeStr(Date.now()); }, 1000);
+// 看门狗：推送超过7秒没消息视为断线，重连；数据时间显示最后收到数据时刻
+setInterval(function(){
+  if (WS.connected && Date.now() - WS.lastMsg > 7000 && WS.sock){
+    try { WS.sock.close(); } catch(e){}
+  }
+  if (S.lastOk) $("clock").textContent = timeStr(S.lastOk);
+}, 1000);
 document.addEventListener("visibilitychange", function(){
-  if (!document.hidden) refreshAll(false);
+  if (!document.hidden){
+    if (!WS.connected) wsConnect();
+    refreshAll(false);
+  }
 });
 </script>
 </body>
