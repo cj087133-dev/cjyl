@@ -75,9 +75,13 @@
   .tfbar button{padding:5px 13px;border-radius:7px;color:var(--tx2);font-size:13px;border:1px solid transparent}
   .tfbar button.on{color:var(--acc);background:rgba(240,185,11,.1);border-color:rgba(240,185,11,.35);font-weight:600}
   .tfbar .ohlc{margin-left:auto;color:var(--tx3);font-size:11.5px;font-family:var(--mono)}
-  .chartwrap{position:relative;height:440px}
+  .col>.card{flex:none}
+  .chartwrap{position:relative;height:440px;min-height:360px;flex:none}
   .chartwrap canvas{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:pan-y}
-  .chart-msg{position:absolute;inset:0;display:none;place-items:center;color:var(--tx2);text-align:center;padding:20px}
+  .chart-msg{position:absolute;inset:0;display:grid;place-items:center;color:var(--tx2);text-align:center;padding:20px;z-index:2}
+  .chart-msg p{margin:0 0 14px;line-height:1.65}
+  .chart-retry{display:none;background:var(--acc);color:#141414;font-weight:700;border-radius:10px;padding:11px 24px;min-height:44px;font-size:14px}
+  .chart-retry.show{display:inline-block}
   .legend{display:flex;gap:16px;padding:7px 16px 11px;color:var(--tx3);font-size:11.5px;flex-wrap:wrap}
   .legend i{display:inline-block;width:14px;height:3px;border-radius:2px;vertical-align:middle;margin-right:5px}
 
@@ -163,7 +167,7 @@
     .layout{display:block;padding:8px 8px 86px}
     .col{display:none}
     .col.view-on{display:flex}
-    .chartwrap{height:380px}
+    .chartwrap{height:380px;min-height:340px}
     .bigpx{font-size:27px}
     .pstats{gap:14px;margin-left:0}
     .scen{grid-template-columns:1fr}
@@ -233,8 +237,13 @@
         <span class="ohlc" id="ohlcRead"></span>
       </div>
       <div class="chartwrap" id="chartwrap">
-        <canvas id="chart"></canvas>
-        <div class="chart-msg" id="chartMsg">K线加载中…</div>
+        <canvas id="chart" width="800" height="440"></canvas>
+        <div class="chart-msg" id="chartMsg">
+          <div>
+            <p id="chartMsgText">K线加载中…正在拉取历史K线</p>
+            <button type="button" class="chart-retry" id="chartRetry">重新加载K线</button>
+          </div>
+        </div>
       </div>
       <div class="legend">
         <span><i style="background:#f0b90b"></i>EMA20</span>
@@ -336,6 +345,7 @@ var S = {
   candles: {},            // tf -> [{t,o,h,l,c,v}] 当前币
   book: null,             // {asks:[[p,q]],bids:[[p,q]],ts}
   analysis: null, lastOk: 0, failStreak: 0, hover: null,
+  candleLoading: {}, candleError: {}, candleAttempt: {}, candleSrc: {}, _candlePromise: {},
   pollMs: 800, rlUntil: 0, everOk: false, srcDown: false, _rendered: {}, _renderedBig: null, _pollFlip: 0
 };
 var $ = function(id){ return document.getElementById(id); };
@@ -394,7 +404,7 @@ var SRC = {
       });
     },
     candles:function(c, tf){
-      return fetchJson("https://www.okx.com/api/v5/market/candles?instId="+c.okx+"&bar="+tf+"&limit=200").then(function(j){
+      return fetchJson("https://www.okx.com/api/v5/market/candles?instId="+c.okx+"&bar="+tf+"&limit=200", 6000).then(function(j){
         if (!j.data || !j.data.length) throw new Error("empty");
         return j.data.slice().reverse().map(function(r){
           return {t:+r[0], o:+r[1], h:+r[2], l:+r[3], c:+r[4], v:+r[5]};
@@ -421,7 +431,7 @@ var SRC = {
     },
     candles:function(c, tf){
       var iv = {"15m":15,"1H":60,"4H":240,"1D":1440}[tf];
-      return fetchJson("https://api.kraken.com/0/public/OHLC?pair="+c.kraken+"&interval="+iv).then(function(j){
+      return fetchJson("https://api.kraken.com/0/public/OHLC?pair="+c.kraken+"&interval="+iv, 6000).then(function(j){
         var k = Object.keys(j.result||{}).filter(function(x){ return x!=="last"; })[0];
         if (!k) throw new Error("empty");
         return j.result[k].slice(-200).map(function(r){
@@ -451,7 +461,7 @@ var SRC = {
       var end = new Date(), start = new Date(end.getTime() - gran*1000*(tf==="4H"?300:200));
       var url = "https://api.exchange.coinbase.com/products/"+c.cb+"/candles?granularity="+gran+
                 "&start="+start.toISOString()+"&end="+end.toISOString();
-      return fetchJson(url).then(function(j){
+      return fetchJson(url, 6000).then(function(j){
         if (!j || !j.length) throw new Error("empty");
         var rows = j.slice().reverse().map(function(r){
           return {t:r[0]*1000, l:r[1], h:r[2], o:r[3], c:r[4], v:r[5]};
@@ -827,19 +837,41 @@ function renderBook(){
 }
 
 /* ================= K线图 ================= */
+function setChartMsg(text, showRetry){
+  var msg = $("chartMsg");
+  if (!msg) return;
+  msg.style.display = "grid";
+  $("chartMsgText").textContent = text;
+  $("chartRetry").className = "chart-retry" + (showRetry ? " show" : "");
+}
+var _drawQueued = false;
+function scheduleDrawChart(){
+  if (_drawQueued) return;
+  _drawQueued = true;
+  var run = function(){ _drawQueued = false; drawChart(); };
+  if (window.requestAnimationFrame)
+    requestAnimationFrame(function(){ requestAnimationFrame(run); });
+  else setTimeout(run, 30);
+}
 function drawChart(){
   var wrap = $("chartwrap"), cv = $("chart"), msg = $("chartMsg");
+  if (!wrap || !cv) return;
+  var W = wrap.clientWidth, H = wrap.clientHeight;
+  // 容器被底部导航隐藏时尺寸为0：不要把画布清成0，等重新显示时由
+  // showView / ResizeObserver 触发重绘。
+  if (W < 10 || H < 10) return;
   var candles = S.candles[S.tf];
   if (!candles || candles.length < 10){
-    msg.style.display = "grid";
-    msg.textContent = S.lastOk ? "K线加载中…（数据源 "+S.sourceName+"）"
-      : "暂无实时数据，正在连接 OKX / Kraken / Coinbase…";
+    if (S.candleError[S.tf] && !S.candleLoading[S.tf])
+      setChartMsg(S.coin.sym+" "+TF_LABEL[S.tf]+"K线没拉到。网络或接口暂时不通，点下面按钮重试；价格推送不受影响。", true);
+    else
+      setChartMsg("K线加载中…正在拉取 "+S.coin.sym+" "+TF_LABEL[S.tf]+"历史K线（OKX 拉不到会自动切 Coinbase / Kraken）", false);
     return;
   }
   msg.style.display = "none";
   var dpr = window.devicePixelRatio || 1;
-  var W = wrap.clientWidth, H = wrap.clientHeight;
-  if (cv.width !== W*dpr || cv.height !== H*dpr){ cv.width=W*dpr; cv.height=H*dpr; }
+  var cw = Math.round(W*dpr), ch = Math.round(H*dpr);
+  if (cv.width !== cw || cv.height !== ch){ cv.width=cw; cv.height=ch; }
   var ctx = cv.getContext("2d");
   ctx.setTransform(dpr,0,0,dpr,0,0);
   ctx.clearRect(0,0,W,H);
@@ -1179,8 +1211,13 @@ function onOkxMsg(j){
   } else if (ch.indexOf("candle") === 0){
     if (inst !== S.coin.okx) return;
     var tf = ch.slice(6), cs = S.candles[tf];
-    if (!cs || !cs.length) return;
     var row = {t:+d[0], o:+d[1], h:+d[2], l:+d[3], c:+d[4], v:+d[5]};
+    if (!cs || !cs.length){
+      // 历史蜡烛还没拉到：先种下这一根，并立刻用REST补历史，不干等推送
+      S.candles[tf] = [row];
+      refreshCandles(tf);
+      return;
+    }
     var last = cs[cs.length-1];
     if (row.t === last.t) cs[cs.length-1] = row;
     else if (row.t > last.t){ cs.push(row); if (cs.length > 220) cs.shift(); }
@@ -1229,6 +1266,9 @@ function wsConnect(){
     }
     $("errbar").className = "errbar";
     updateModeLabel();
+    var cur = S.candles[S.tf];
+    if (!cur || cur.length < 10) refreshCandles(S.tf);
+    scheduleDrawChart();
   };
   sock.onmessage = function(ev){
     if (ev.data === "pong") return;
@@ -1300,27 +1340,95 @@ function refreshBook(){
     if (e && e.rateLimited) noteRateLimit(); else noteFail();
   });
 }
-function refreshCandles(onlyTf){
+function validCandles(cs){
+  if (!cs || !cs.length) return [];
+  var clean = cs.filter(function(c){
+    return c && isFinite(c.t) && isFinite(c.o) && isFinite(c.h) &&
+           isFinite(c.l) && isFinite(c.c) && c.h >= c.l && c.c > 0;
+  }).sort(function(a,b){ return a.t-b.t; });
+  var out = [];
+  clean.forEach(function(c){
+    if (out.length && out[out.length-1].t === c.t) out[out.length-1] = c;
+    else out.push(c);
+  });
+  return out;
+}
+/* K线走REST拉历史蜡烛，不等WebSocket。当前源拉不到就依次切
+   Coinbase / Kraken / OKX；实时推送连着时也不能把失败吞掉。 */
+function fetchCandlesFallback(coin, tf){
+  var order = [];
+  [S.source, "coinbase", "kraken", "okx"].forEach(function(k){
+    if (order.indexOf(k) < 0) order.push(k);
+  });
+  function attempt(i){
+    if (i >= order.length) return Promise.reject(new Error("all candle sources failed"));
+    return SRC[order[i]].candles(coin, tf).then(function(cs){
+      cs = validCandles(cs);
+      if (cs.length < 10) throw new Error("too few candles");
+      return {candles: cs, source: order[i]};
+    }, function(e){
+      if (e && e.rateLimited) noteRateLimit();
+      return attempt(i+1);
+    });
+  }
+  return attempt(0);
+}
+function loadCandleTf(tf, force){
+  if (S.candleLoading[tf] && S._candlePromise[tf]) return S._candlePromise[tf];
+  if (!force && S.candleError[tf] && Date.now() - (S.candleAttempt[tf]||0) < 8000)
+    return Promise.resolve(false);
   var coin = S.coin;
-  var list = onlyTf ? [onlyTf] : TFS;
-  return Promise.all(list.map(function(tf){
-    return src().candles(coin, tf).then(function(cs){
-      if (S.coin === coin) S.candles[tf] = cs;
-      return true;
-    }, function(){ return false; });
-  })).then(function(res){
-    if (res.some(Boolean)) noteOk(); else noteFail();
+  S.candleLoading[tf] = true;
+  S.candleAttempt[tf] = Date.now();
+  delete S.candleError[tf];
+  if (tf === S.tf) drawChart();
+  var p = fetchCandlesFallback(coin, tf).then(function(r){
+    if (S.coin !== coin) return false;
+    S.candles[tf] = r.candles;
+    S.candleSrc[tf] = r.source;
+    delete S.candleError[tf];
+    noteOk();
     S.analysis = analyze() || S.analysis;
     _lastVerdict = Date.now();
     renderAll();
+    return true;
+  }, function(){
+    if (S.coin === coin){
+      S.candleError[tf] = true;
+      if (tf === S.tf) drawChart();
+    }
+    return false;
+  }).then(function(ok){
+    if (S._candlePromise[tf] === p){
+      S.candleLoading[tf] = false;
+      delete S._candlePromise[tf];
+    }
+    if (S.coin === coin && tf === S.tf) drawChart();
+    return ok;
   });
+  S._candlePromise[tf] = p;
+  return p;
+}
+function refreshCandles(onlyTf, force){
+  if (onlyTf) return loadCandleTf(onlyTf, force);
+  // 先拉当前周期，画出来再补其它周期，不让四路请求互相拖慢首屏K线
+  var cur = S.tf;
+  return loadCandleTf(cur, force).then(function(){
+    var rest = TFS.filter(function(tf){ return tf !== cur; });
+    return Promise.all(rest.map(function(tf){ return loadCandleTf(tf, force); }));
+  });
+}
+function resetCandleState(){
+  S.candles = {}; S.candleLoading = {}; S.candleError = {};
+  S.candleAttempt = {}; S.candleSrc = {}; S._candlePromise = {};
 }
 function renderAll(){
   renderHead(); renderTfGrid(); renderVerdict(); renderBook(); drawChart();
 }
 function refreshAll(hard){
-  if (hard){ S.candles = {}; S.book = null; }
-  refreshTickers(true); refreshBook(); refreshCandles();
+  if (hard){ resetCandleState(); S.book = null; }
+  // K线REST优先：先把历史蜡烛画出来，不等WebSocket推送
+  refreshCandles(); refreshTickers(true); refreshBook();
 }
 function switchCoin(sym, scrollChart){
   var c = coinBySym(sym); if (!c || c === S.coin) {
@@ -1328,7 +1436,7 @@ function switchCoin(sym, scrollChart){
     return;
   }
   var oldCoin = S.coin;
-  S.coin = c; S.candles = {}; S.book = null; S.hover = null; S._renderedBig = null;
+  S.coin = c; resetCandleState(); S.book = null; S.hover = null; S._renderedBig = null;
   wsResubscribeCoin(oldCoin, c);
   Array.prototype.forEach.call(document.querySelectorAll(".wl-row"), function(el){
     el.classList.toggle("on", el.getAttribute("data-sym")===sym);
@@ -1339,8 +1447,10 @@ function switchCoin(sym, scrollChart){
   $("bookSym").textContent = sym + "/USDT · 上下2%";
   if (!S.tickers[sym]){ $("bigPx").textContent = "—"; $("bigChg").textContent = "—"; }
   $("verdictOne").textContent = "正在拉取 "+sym+" 实时行情…";
-  refreshAll(false);
   if (scrollChart) showView("chart");
+  drawChart(); // 立刻显示加载中，不留旧图或空白
+  refreshAll(false);
+  scheduleDrawChart();
 }
 
 /* ================= 移动端底部导航 ================= */
@@ -1352,7 +1462,13 @@ function showView(view){
   Array.prototype.forEach.call(document.querySelectorAll("#bottomnav button"), function(el){
     el.classList.toggle("on", el.getAttribute("data-view")===view);
   });
-  if (view==="chart") setTimeout(drawChart, 30);
+  if (view==="chart"){
+    // 容器刚从隐藏变显示，等布局落定后按真实尺寸重绘
+    scheduleDrawChart();
+    setTimeout(drawChart, 60);
+    var cs = S.candles[S.tf];
+    if (!cs || cs.length < 10) refreshCandles(S.tf);
+  }
   window.scrollTo(0,0);
 }
 
@@ -1362,11 +1478,21 @@ bindChartHover();
 Array.prototype.forEach.call(document.querySelectorAll("#tfbar button"), function(btn){
   btn.addEventListener("click", function(){
     S.tf = btn.getAttribute("data-tf"); S.hover = null;
+    $("ohlcRead").textContent = "";
     Array.prototype.forEach.call(document.querySelectorAll("#tfbar button"), function(b){
       b.classList.toggle("on", b===btn);
     });
-    if (!S.candles[S.tf]) refreshCandles(S.tf); else drawChart();
+    drawChart(); // 有数据立刻画，没有立刻显示加载中/重试，不空白
+    var cs = S.candles[S.tf];
+    if (!cs || cs.length < 10 || S.candleError[S.tf])
+      refreshCandles(S.tf, true);
+    else if (Date.now() - (S.candleAttempt[S.tf]||0) > 20000)
+      refreshCandles(S.tf);
+    scheduleDrawChart();
   });
+});
+$("chartRetry").addEventListener("click", function(){
+  refreshCandles(S.tf, true);
 });
 Array.prototype.forEach.call(document.querySelectorAll("#bottomnav button"), function(btn){
   btn.addEventListener("click", function(){ showView(btn.getAttribute("data-view")); });
@@ -1380,9 +1506,16 @@ Array.prototype.forEach.call(document.querySelectorAll("#chips button"), functio
   btn.addEventListener("click", function(){ askAI(btn.textContent); });
 });
 var resizeTimer = null;
-window.addEventListener("resize", function(){
+function onViewportChange(){
+  scheduleDrawChart();
   clearTimeout(resizeTimer); resizeTimer = setTimeout(drawChart, 120);
-});
+}
+window.addEventListener("resize", onViewportChange);
+window.addEventListener("orientationchange", onViewportChange);
+if (window.ResizeObserver){
+  // 底部导航切换、容器隐藏后显示、窗口尺寸变化都会改容器尺寸
+  new ResizeObserver(function(){ scheduleDrawChart(); }).observe($("chartwrap"));
+}
 addMsg("我是趋势看盘 AI。行情、K线、买卖盘都是实时的，你问我的时候，我用那一刻的数据当场算给你。\n试试问：现在怎么看？支撑阻力在哪？盘口谁强？", "ai");
 refreshAll(false);
 wsConnect();
@@ -1398,6 +1531,14 @@ wsConnect();
 })();
 setInterval(function(){ if (!WS.bookOk) refreshCandles(S.tf); }, 15000);
 setInterval(function(){ refreshCandles(); }, 60000);
+// K线看门狗：当前周期没数据就自动重试（多源兜底），不依赖推送状态
+setInterval(function(){
+  if (document.hidden) return;
+  var cs = S.candles[S.tf];
+  if ((!cs || cs.length < 10) && !S.candleLoading[S.tf] &&
+      Date.now() - (S.candleAttempt[S.tf]||0) >= 8000)
+    refreshCandles(S.tf);
+}, 5000);
 // 看门狗：推送超过7秒没消息视为断线，重连；数据时间显示最后收到数据时刻
 setInterval(function(){
   if (WS.connected && Date.now() - WS.lastMsg > 7000 && WS.sock){
@@ -1409,6 +1550,7 @@ document.addEventListener("visibilitychange", function(){
   if (!document.hidden){
     if (!WS.connected) wsConnect();
     refreshAll(false);
+    scheduleDrawChart();
   }
 });
 </script>
