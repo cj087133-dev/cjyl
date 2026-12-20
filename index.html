@@ -1100,10 +1100,20 @@ function askAI(q){
   typing.className = "msg ai";
   typing.innerHTML = '<span class="typing"><i></i><i></i><i></i></span>';
   log.appendChild(typing); log.scrollTop = log.scrollHeight;
-  // 实时推送在工作就直接用最新数据；否则先刷新一轮再回答
+  // 回答前先把四个周期K线补齐，不然趋势会报数据不足
+  var needCandles = TFS.some(function(tf){
+    return !S.candles[tf] || S.candles[tf].length < 55;
+  });
   var fresh = WS.connected && Date.now() - WS.lastMsg < 3000;
-  var pre = fresh ? Promise.resolve()
-                  : refreshTickers(true).then(function(){ return refreshBook(); });
+  var pre = (fresh ? Promise.resolve()
+                  : refreshTickers(true).then(function(){ return refreshBook(); }))
+    .then(function(){
+      if (!needCandles) return;
+      return Promise.race([
+        refreshCandles(null, true),
+        new Promise(function(res){ setTimeout(res, 9000); })
+      ]);
+    });
   pre.catch(function(){}).then(function(){
     setTimeout(function(){
       typing.remove();
@@ -1531,13 +1541,15 @@ wsConnect();
 })();
 setInterval(function(){ if (!WS.bookOk) refreshCandles(S.tf); }, 15000);
 setInterval(function(){ refreshCandles(); }, 60000);
-// K线看门狗：当前周期没数据就自动重试（多源兜底），不依赖推送状态
+// K线看门狗：任一周期没补齐就自动重试（多源兜底），不依赖推送状态
 setInterval(function(){
   if (document.hidden) return;
-  var cs = S.candles[S.tf];
-  if ((!cs || cs.length < 10) && !S.candleLoading[S.tf] &&
-      Date.now() - (S.candleAttempt[S.tf]||0) >= 8000)
-    refreshCandles(S.tf);
+  TFS.forEach(function(tf){
+    var cs = S.candles[tf];
+    if ((!cs || cs.length < 55) && !S.candleLoading[tf] &&
+        Date.now() - (S.candleAttempt[tf]||0) >= 8000)
+      refreshCandles(tf);
+  });
 }, 5000);
 // 看门狗：推送超过7秒没消息视为断线，重连；数据时间显示最后收到数据时刻
 setInterval(function(){
